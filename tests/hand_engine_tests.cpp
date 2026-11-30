@@ -342,6 +342,9 @@ void test_evaluator_ordering_and_validation() {
                                 standard_deck()[3], standard_deck()[4]};
     invalid[2].rank = static_cast<Rank>(1);
     rejects([&] { (void)evaluator.evaluate(invalid); });
+    invalid[2] = standard_deck()[5];
+    invalid[2].suit = static_cast<Suit>(4);
+    rejects([&] { (void)evaluator.evaluate(invalid); });
 }
 
 void test_dealing_and_observation() {
@@ -437,6 +440,26 @@ void test_validation_and_rollback() {
     duplicate_player.players[1].player = duplicate_player.players[0].player;
     rejects([&] { (void)engine.start(duplicate_player); });
 
+    auto negative_stack = base;
+    negative_stack.players[1].stack = -1;
+    rejects([&] { (void)engine.start(negative_stack); });
+
+    auto one_player = base;
+    one_player.players.resize(1);
+    rejects([&] { (void)engine.start(one_player); });
+
+    auto no_small_blind = base;
+    no_small_blind.stakes.small_blind = 0;
+    rejects([&] { (void)engine.start(no_small_blind); });
+
+    auto reversed_blinds = base;
+    reversed_blinds.stakes.small_blind = 200;
+    rejects([&] { (void)engine.start(reversed_blinds); });
+
+    auto unmarked_ante = base;
+    unmarked_ante.stakes.ante = 10;
+    rejects([&] { (void)engine.start(unmarked_ante); });
+
     auto bad_blinds = base;
     bad_blinds.blinds = BlindPositions{std::nullopt, 9};
     rejects([&] { (void)engine.start(bad_blinds); });
@@ -512,6 +535,27 @@ void test_preflop_and_reopening_rules() {
         require(legal.call_cost == std::optional<Chips>(50), "call after short all-in is wrong");
         require(!legal.full_raise.has_value() && !legal.short_all_in_to.has_value(),
                 "a single short all-in incorrectly reopened betting");
+    }
+
+    {
+        // Two short all-ins that total less than a full raise do not reopen
+        // betting for players who have already acted since the last full raise.
+        auto state = engine.start(make_setup({{10, 0, 1000}, {20, 1, 250}, {30, 2, 280}, {40, 3, 1000}}, 0,
+                                             {50, 100, 0, AnteKind::none}, deck));
+        engine.apply_action(*state, {ActionKind::raise_to, 200}); // seat 3 full raise
+        engine.apply_action(*state, {ActionKind::call, 0});       // seat 0 calls the raise
+        engine.apply_action(*state, {ActionKind::raise_to, 250}); // seat 1 short all-in
+        engine.apply_action(*state, {ActionKind::raise_to, 280}); // seat 2 short all-in (cumulative 80)
+        require(acting(*state) == 3, "short all-ins returned action to the wrong seat");
+        auto legal = engine.observe(*state, 3).legal;
+        require(legal.call_cost == std::optional<Chips>(80), "cumulative short call amount is wrong");
+        require(!legal.full_raise.has_value() && !legal.short_all_in_to.has_value(),
+                "cumulative short all-ins below a full raise reopened betting");
+        engine.apply_action(*state, {ActionKind::call, 0});
+        require(acting(*state) == 0, "short all-ins did not reach the previous caller");
+        legal = engine.observe(*state, 0).legal;
+        require(!legal.full_raise.has_value() && !legal.short_all_in_to.has_value(),
+                "cumulative short all-ins reopened betting for a previous caller");
     }
 
     {
@@ -621,6 +665,29 @@ void test_side_pots_and_refunds() {
                 "main pot is wrong");
         require(result.pots[1].amount == 400 && result.pots[1].eligible.size() == 2,
                 "side pot is wrong");
+    }
+
+    {
+        // The small blind folds after posting; those chips are dead money spread
+        // across the main and side pots but the folded seat is never eligible.
+        const auto deck = deck_with({"2c", "Ks", "As", "3d", "Kd", "Ad", "2h", "4c", "6d", "8s", "Jc"});
+        auto state = engine.start(make_setup({{10, 0, 1000}, {20, 1, 1000}, {30, 2, 1000}}, 0,
+                                             {50, 100, 0, AnteKind::none}, deck));
+        engine.apply_action(*state, {ActionKind::raise_to, 300}); // button
+        engine.apply_action(*state, {ActionKind::fold, 0});       // small blind
+        engine.apply_action(*state, {ActionKind::call, 0});       // big blind
+        run_passive_to_terminal(engine, *state);
+        const auto result = engine.result(*state);
+        require(result.players[0].final_stack == 1350 && result.players[1].final_stack == 950 &&
+                    result.players[2].final_stack == 700,
+                "folded dead money was not awarded correctly");
+        require(result.pots.size() == 2, "folded dead money changed the side-pot layering");
+        require(result.pots[0].amount == 150 &&
+                    result.pots[0].eligible == std::vector<Seat>{0, 2},
+                "folded dead money main pot is wrong");
+        require(result.pots[1].amount == 500 &&
+                    result.pots[1].eligible == std::vector<Seat>{0, 2},
+                "folded dead money side pot is wrong");
     }
 
     {
@@ -792,13 +859,15 @@ void test_conservation() {
         std::vector<SeatAssignment> players;
         Chips total = 0;
         for (unsigned seat = 0; seat < count; ++seat) {
-            const Chips stack = 20 + static_cast<Chips>(random() % 980);
+            // Stacks are deliberately allowed below the big blind so short
+            // blinds and all-in forced bets are exercised.
+            const Chips stack = 1 + static_cast<Chips>(random() % 1'000);
             total += stack;
             players.push_back({1'000 + seat, static_cast<Seat>(seat), stack});
         }
         Stakes stakes;
         stakes.small_blind = 1 + static_cast<Chips>(random() % 10);
-        stakes.big_blind = stakes.small_blind * 2;
+        stakes.big_blind = stakes.small_blind + 1 + static_cast<Chips>(random() % 10);
         switch (random() % 3) {
         case 1:
             stakes.ante_kind = AnteKind::per_player;
@@ -813,7 +882,18 @@ void test_conservation() {
         }
         auto deck = standard_deck();
         std::shuffle(deck.begin(), deck.end(), random);
-        auto setup = make_setup(players, static_cast<Seat>(random() % count), stakes, deck);
+        // The button may be a dead seat; explicit blinds occasionally include a
+        // dead small blind, matching tournament hands.
+        auto setup = make_setup(players, static_cast<Seat>(random() % (count + 2)), stakes, deck);
+        if (random() % 2 == 0) {
+            const auto big = static_cast<Seat>(random() % count);
+            std::optional<Seat> small;
+            if (random() % 2 == 0) {
+                const auto candidate = static_cast<Seat>(random() % count);
+                if (candidate != big) small = candidate;
+            }
+            setup.blinds = BlindPositions{small, big};
+        }
         auto state = engine.start(setup);
 
         std::size_t guard = 0;
@@ -878,6 +958,11 @@ void test_conservation() {
             require(again.players[i].final_stack == result.players[i].final_stack &&
                         again.players[i].net_chips == result.players[i].net_chips,
                     "result is not idempotent");
+        require(again.pots.size() == result.pots.size(), "result pots are not idempotent");
+        for (std::size_t i = 0; i < result.pots.size(); ++i)
+            require(again.pots[i].amount == result.pots[i].amount &&
+                        again.pots[i].eligible == result.pots[i].eligible,
+                    "result pots are not idempotent");
     }
 
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(

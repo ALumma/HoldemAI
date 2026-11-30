@@ -353,21 +353,13 @@ public:
     }
 
     void refund_uncalled_wagers() {
-        std::vector<Chips> live_wagers;
-        for (const auto& player : players)
-            if (is_live_player(player)) live_wagers.push_back(player.wagered);
-        if (live_wagers.empty()) throw std::logic_error("hand has no live player");
-        const auto max_live = *std::max_element(live_wagers.begin(), live_wagers.end());
+        if (std::none_of(players.begin(), players.end(),
+                         [](const EnginePlayer& player) { return !player.folded; }))
+            throw std::logic_error("hand has no live player");
 
-        for (auto& player : players) {
-            if (player.wagered > max_live) {
-                const auto refund = player.wagered - max_live;
-                player.stack = checked_add(player.stack, refund);
-                player.wagered = max_live;
-            }
-        }
-
-        // A unique highest wager is uncalled. Repeat until the top is shared.
+        // A unique highest wager is uncalled. Folded players' wagers are dead
+        // money: they still count when deciding whether a wager was matched,
+        // but a folded wager is never refunded. Repeat until the top is shared.
         for (;;) {
             std::vector<Chips> levels;
             levels.reserve(players.size());
@@ -385,7 +377,7 @@ public:
                     holder = i;
                 }
             }
-            if (holders != 1) break;
+            if (holders != 1 || !is_live_player(players[holder])) break;
             const auto refund = top - second;
             players[holder].stack = checked_add(players[holder].stack, refund);
             players[holder].wagered = second;
