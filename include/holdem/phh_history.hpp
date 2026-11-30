@@ -30,8 +30,13 @@ namespace holdem {
 // from the documented engine deal order; events contain only board `Card`
 // entries and player `Action` entries. `_holdemai_event_kinds` is parallel to
 // `HandRecord::events` and disambiguates check from call. Board cards are
-// grouped as one three-card flop, then one turn, then one river. Decode returns
-// `setup.players` and `result.players` sorted by ascending engine seat.
+// grouped as one three-card flop, then one turn, then one river.
+//
+// `_holdemai_player_order` (and, when a result is present,
+// `_holdemai_result_order`) store the original `setup.players` and
+// `result.players` order as arrays of PHH indexes. Decode restores that order;
+// when an order field is absent (for example in a hand-written file) decode
+// falls back to ascending engine seat.
 class PhhHistoryCodec final : public HistoryCodec {
 public:
     [[nodiscard]] std::string encode(const HandRecord&) const override;

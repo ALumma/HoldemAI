@@ -537,6 +537,21 @@ bool is_numeric(const Value& value) {
     return value.type == Value::Type::integer || value.type == Value::Type::floating;
 }
 
+bool numeric_is_nonnegative(const Value& value) {
+    if (value.type == Value::Type::integer) return value.integer >= 0;
+    if (value.type == Value::Type::floating)
+        return std::isfinite(value.floating) && value.floating >= 0;
+    return false;
+}
+
+bool numeric_equals_integer(const Value& value, std::int64_t expected) {
+    if (value.type == Value::Type::integer) return value.integer == expected;
+    if (value.type == Value::Type::floating)
+        return std::isfinite(value.floating) &&
+               static_cast<long double>(value.floating) == static_cast<long double>(expected);
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Card and player-position helpers.
 // ---------------------------------------------------------------------------
@@ -732,6 +747,19 @@ public:
         pending_.assign(players_.size(), false);
         for (std::size_t i = 0; i < players_.size(); ++i) pending_[i] = is_active(players_[i]);
         actor_ = next_pending_after(blinds_.big_blind);
+        // Mirror HoldemHandEngine::start(): with at most one active player and
+        // nothing owed, there is no betting decision; deal straight to a chance
+        // node (for example a blind all-in with one opponent left to call).
+        if (actor_ && active_count() <= 1) {
+            const auto index = index_of_seat(*actor_);
+            const Chips owed = current_bet_ > players_[index].street
+                                   ? current_bet_ - players_[index].street
+                                   : 0;
+            if (owed == 0) {
+                std::fill(pending_.begin(), pending_.end(), false);
+                actor_.reset();
+            }
+        }
     }
 
     std::optional<Seat> actor() const { return actor_; }
@@ -1254,6 +1282,16 @@ std::string PhhHistoryCodec::encode(const HandRecord& record) const {
         ids.push_back(it->player);
     }
 
+    std::map<Seat, std::size_t> phh_index_by_seat;
+    for (std::size_t i = 0; i < order.size(); ++i) phh_index_by_seat.emplace(order[i], i);
+    std::map<PlayerId, std::size_t> phh_index_by_player;
+    for (std::size_t i = 0; i < ids.size(); ++i) phh_index_by_player.emplace(ids[i], i);
+
+    std::vector<Chips> player_order_text;
+    player_order_text.reserve(setup.players.size());
+    for (const auto& player : setup.players)
+        player_order_text.push_back(static_cast<Chips>(phh_index_by_seat.at(player.seat)));
+
     const auto anticipants = standard_antes(setup, blinds, order);
     const auto blind_amounts = standard_blinds(setup, blinds, order);
     const auto planned = plan_events(record, setup, blinds, order, *setup.deck, deal_order);
@@ -1320,6 +1358,7 @@ std::string PhhHistoryCodec::encode(const HandRecord& record) const {
     for (const auto id : ids) id_text.push_back(static_cast<Chips>(id));
     text += "_holdemai_player_ids = " + array_of_ints(id_text) + "\n";
     text += "_holdemai_seats = " + array_of_seats(seats) + "\n";
+    text += "_holdemai_player_order = " + array_of_ints(player_order_text) + "\n";
     text += "_holdemai_stakes = " + array_of_ints({setup.stakes.small_blind, setup.stakes.big_blind,
                                                    setup.stakes.ante}) + "\n";
     text += "_holdemai_ante_kind = " + std::to_string(static_cast<int>(setup.stakes.ante_kind)) + "\n";
@@ -1341,6 +1380,14 @@ std::string PhhHistoryCodec::encode(const HandRecord& record) const {
             if (!results.emplace(entry.player, &entry).second) fail("duplicate player result");
         }
         if (results.size() != ids.size()) fail("result must contain every player exactly once");
+        std::vector<Chips> result_order_text;
+        result_order_text.reserve(record.result->players.size());
+        for (const auto& entry : record.result->players) {
+            const auto it = phh_index_by_player.find(entry.player);
+            if (it == phh_index_by_player.end()) fail("result contains an unknown player");
+            result_order_text.push_back(static_cast<Chips>(it->second));
+        }
+        text += "_holdemai_result_order = " + array_of_ints(result_order_text) + "\n";
         std::string result_text = "_holdemai_result = { players = [";
         for (std::size_t i = 0; i < ids.size(); ++i) {
             const auto it = results.find(ids[i]);
@@ -1381,8 +1428,9 @@ HandRecord PhhHistoryCodec::decode(std::string_view input) const {
         "max_completion_betting_or_raising_count", "open_pair_big_betting_status",
         "full_blind_or_straddle_status", "pot_limit_overbetting_status", "time_limit", "time_banks",
         "_holdemai_rules_version", "_holdemai_hand_id", "_holdemai_button", "_holdemai_player_ids",
-        "_holdemai_seats", "_holdemai_stakes", "_holdemai_ante_kind", "_holdemai_blinds_present",
-        "_holdemai_blinds", "_holdemai_deck", "_holdemai_event_kinds", "_holdemai_result"};
+        "_holdemai_seats", "_holdemai_player_order", "_holdemai_stakes", "_holdemai_ante_kind",
+        "_holdemai_blinds_present", "_holdemai_blinds", "_holdemai_deck", "_holdemai_event_kinds",
+        "_holdemai_result", "_holdemai_result_order"};
     for (const auto& [key, value] : root) {
         (void)value;
         if (known_fields.count(key) == 0) fail("unknown field '" + key + "'");
@@ -1433,6 +1481,30 @@ HandRecord PhhHistoryCodec::decode(std::string_view input) const {
         if (stack <= 0) fail("starting stack must be positive");
         stacks.push_back(stack);
     }
+
+    const auto parse_permutation = [&](std::string_view name)
+        -> std::optional<std::vector<std::size_t>> {
+        if (!has_field(root, name)) return std::nullopt;
+        const auto& values = require_array(require_field(root, name), name);
+        if (values.size() != players_count) fail(std::string(name) + " has the wrong length");
+        std::vector<std::size_t> order;
+        order.reserve(players_count);
+        std::vector<bool> seen(players_count, false);
+        for (const auto& value : values) {
+            const auto index = require_integer(value, name);
+            if (index < 0 || static_cast<std::uint64_t>(index) >= players_count)
+                fail(std::string(name) + " contains an out-of-range PHH index");
+            const auto slot = static_cast<std::size_t>(index);
+            if (seen[slot]) fail(std::string(name) + " contains a duplicate PHH index");
+            seen[slot] = true;
+            order.push_back(slot);
+        }
+        return order;
+    };
+    const auto player_order = parse_permutation("_holdemai_player_order");
+    const auto result_order = parse_permutation("_holdemai_result_order");
+    if (result_order && !has_field(root, "_holdemai_result"))
+        fail("_holdemai_result_order is present without _holdemai_result");
 
     const auto button = require_integer(require_field(root, "_holdemai_button"), "_holdemai_button");
     if (button < 0 || button > 255) fail("button is outside 0..255");
@@ -1651,11 +1723,20 @@ HandRecord PhhHistoryCodec::decode(std::string_view input) const {
         for (const auto& value : require_array(require_field(root, "players"), "players"))
             (void)require_string(value, "players[]");
     }
-    for (const auto* name : {"finishing_stacks", "winnings", "time_banks"}) {
+    for (const auto* name : {"finishing_stacks", "winnings"}) {
         if (has_field(root, name)) {
-            for (const auto& value : require_array(require_field(root, name), name))
+            const auto& values = require_array(require_field(root, name), name);
+            if (values.size() != players_count) fail(std::string(name) + " has the wrong length");
+            for (const auto& value : values) {
                 if (!is_numeric(value)) fail("field " + std::string(name) + " must contain numbers");
+                if (!numeric_is_nonnegative(value))
+                    fail("field " + std::string(name) + " must contain nonnegative values");
+            }
         }
+    }
+    if (has_field(root, "time_banks")) {
+        for (const auto& value : require_array(require_field(root, "time_banks"), "time_banks"))
+            if (!is_numeric(value)) fail("field time_banks must contain numbers");
     }
     for (const auto* name : {"ante_trimming_status", "open_pair_big_betting_status",
                              "full_blind_or_straddle_status", "pot_limit_overbetting_status"}) {
@@ -1669,40 +1750,42 @@ HandRecord PhhHistoryCodec::decode(std::string_view input) const {
         require_integer(require_field(root, "starting_board_count"), "starting_board_count") != 1)
         fail("only one starting board is supported");
 
-    if (have_result) {
-        if (has_field(root, "finishing_stacks")) {
-            const auto& values = require_array(require_field(root, "finishing_stacks"), "finishing_stacks");
-            if (values.size() != players_count) fail("finishing_stacks has the wrong length");
-            for (std::size_t i = 0; i < players_count; ++i)
-                if (require_integer(values[i], "finishing_stacks[]") != result_players[i].final_stack)
-                    fail("finishing_stacks conflicts with _holdemai_result");
-        }
-        if (has_field(root, "winnings")) {
-            const auto& values = require_array(require_field(root, "winnings"), "winnings");
-            if (values.size() != players_count) fail("winnings has the wrong length");
-            for (std::size_t i = 0; i < players_count; ++i)
-                if (require_integer(values[i], "winnings[]") != result_players[i].net_chips)
-                    fail("winnings conflicts with _holdemai_result");
-        }
+    if (have_result && has_field(root, "finishing_stacks")) {
+        const auto& values = require_array(require_field(root, "finishing_stacks"), "finishing_stacks");
+        for (std::size_t i = 0; i < players_count; ++i)
+            if (!numeric_equals_integer(values[i], result_players[i].final_stack))
+                fail("finishing_stacks conflicts with _holdemai_result");
     }
+    // `winnings` is gross collected pot money in PHH; HandResult does not record
+    // pot winners, so it cannot be cross-checked against net_chips. It is
+    // validated as a nonnegative numeric array above and otherwise ignored.
 
     HandRecord record;
     record.rules_version =
         require_string(require_field(root, "_holdemai_rules_version"), "_holdemai_rules_version");
 
-    // Build players in ascending seat order.
-    std::vector<std::size_t> by_seat(players_count);
-    for (std::size_t i = 0; i < players_count; ++i) by_seat[i] = i;
-    std::sort(by_seat.begin(), by_seat.end(), [&](std::size_t left, std::size_t right) {
+    std::vector<SeatAssignment> phh_players;
+    phh_players.reserve(players_count);
+    for (std::size_t i = 0; i < players_count; ++i)
+        phh_players.push_back({ids[i], seats[i], stacks[i]});
+
+    std::vector<std::size_t> ascending(players_count);
+    for (std::size_t i = 0; i < players_count; ++i) ascending[i] = i;
+    std::sort(ascending.begin(), ascending.end(), [&](std::size_t left, std::size_t right) {
         return seats[left] < seats[right];
     });
+
+    const auto& setup_order = player_order ? *player_order : ascending;
     record.setup = setup;
+    record.setup.players.clear();
+    for (const auto index : setup_order) record.setup.players.push_back(phh_players[index]);
     record.setup.deck = deck;
     record.events = std::move(events);
     if (have_result) {
+        const auto& chosen_result_order = result_order ? *result_order : setup_order;
         HandResult result;
         result.players.reserve(players_count);
-        for (const auto index : by_seat) result.players.push_back(result_players[index]);
+        for (const auto index : chosen_result_order) result.players.push_back(result_players[index]);
         result.pots = std::move(result_pots);
         record.result = std::move(result);
     }

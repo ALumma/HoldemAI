@@ -569,7 +569,7 @@ void test_optional_fields() {
         "table = 1\n"
         "players = [\"a\", \"b\", \"c\"]\n"
         "finishing_stacks = [1020, 940, 1140]\n"
-        "winnings = [120, -60, -60]\n"
+        "winnings = [180, 0, 0]\n"
         "currency = \"USD\"\n"
         "currency_symbol = \"$\"\n"
         "ante_trimming_status = true\n"
@@ -597,9 +597,81 @@ void test_optional_fields() {
     });
     rejects([&] {
         (void)codec.decode(replace_line(valid + optional, "winnings =",
-                                        "winnings = [120, -60, -59]"));
+                                        "winnings = [180, 0, -1]"));
     });
     rejects([&] { (void)codec.decode(valid + "starting_board_count = 1.5\n"); });
+
+    const std::string optional_floats = replace_line(
+        replace_line(valid + optional, "finishing_stacks =",
+                     "finishing_stacks = [1020.0, 940.0, 1140.0]"),
+        "winnings =", "winnings = [180.0, 0.0, 0.0]");
+    require(same_record(three_handed(), codec.decode(optional_floats)),
+            "numeric optional fields were not compared numerically");
+}
+
+void test_permuted_player_order() {
+    HandRecord record = three_handed();
+    // Deliberately not seat-sorted, and result order differs from setup order:
+    // both permutations must survive independently.
+    record.setup.players = {{101, 1, 1200}, {102, 2, 900}, {100, 0, 1000}};
+    record.result->players = {{102, 1020, 120}, {100, 940, -60}, {101, 1140, -60}};
+
+    const PhhHistoryCodec codec;
+    const std::string text = codec.encode(record);
+    require(text.find("_holdemai_player_order = [2, 0, 1]\n") != std::string::npos,
+            "setup order permutation not emitted");
+    require(text.find("_holdemai_result_order = [0, 1, 2]\n") != std::string::npos,
+            "result order permutation not emitted");
+
+    const HandRecord decoded = codec.decode(text);
+    require(same_record(record, decoded), "permuted player order round trip mismatch");
+    require(decoded.setup.players.size() == 3 &&
+                decoded.setup.players[0].seat == 1 &&
+                decoded.setup.players[1].seat == 2 &&
+                decoded.setup.players[2].seat == 0,
+            "setup.players order was not preserved");
+    require(decoded.result && decoded.result->players.size() == 3 &&
+                decoded.result->players[0].player == 102 &&
+                decoded.result->players[1].player == 100 &&
+                decoded.result->players[2].player == 101,
+            "result.players order was not preserved independently");
+    require(codec.encode(decoded) == text, "permuted re-encode is not deterministic");
+}
+
+void test_blind_all_in_chance_node() {
+    // Mirrors the record produced by HoldemHandEngine when the small blind is
+    // all-in from the blind and only the big blind remains active but owes
+    // nothing: the engine advances straight to a board chance node with no
+    // preflop Action events.
+    HandRecord record;
+    record.rules_version = "blind-all-in";
+    record.setup.id = 13;
+    record.setup.stakes = {5, 10, 0, AnteKind::none};
+    record.setup.button = 1;
+    record.setup.players = {{700, 0, 1000}, {701, 1, 5}};
+    record.setup.blinds = BlindPositions{Seat{1}, Seat{0}};
+    record.setup.deck = deck_with_prefix({"Ah", "Ks", "Ad", "Kc",
+                                          "2c", "3d", "4h", "5s", "6c"});
+    record.events = {parse_card("2c"), parse_card("3d"), parse_card("4h"),
+                     parse_card("5s"), parse_card("6c")};
+
+    const PhhHistoryCodec codec;
+    const std::string text = codec.encode(record);
+    require(text.find("blinds_or_straddles = [5, 10]\n") != std::string::npos,
+            "blind all-in heads-up reversal wrong");
+    require(text.find("starting_stacks = [1000, 5]\n") != std::string::npos,
+            "blind all-in stacks not in PHH order");
+    require(text.find(action("d dh p1 KsKc")) != std::string::npos, "blind all-in BB hole wrong");
+    require(text.find(action("d dh p2 AhAd")) != std::string::npos, "blind all-in SB hole wrong");
+    require(text.find("_holdemai_event_kinds = [\"card\", \"card\", \"card\", \"card\", \"card\"]\n") !=
+                std::string::npos,
+            "blind all-in emitted unexpected action events");
+    require(text.find("\"p1 cc\"") == std::string::npos &&
+                text.find("\"p2 cc\"") == std::string::npos,
+            "blind all-in emitted a preflop action");
+
+    const HandRecord decoded = codec.decode(text);
+    require(same_record(record, decoded), "blind all-in round trip mismatch");
 }
 
 // Published PokerKit fixture (uoftcprg/phh-dataset, dwan-ivey-2009.phh).
@@ -699,6 +771,82 @@ void test_published_dwan_ivey_fixture() {
     require(published.find("????") != std::string::npos, "fixture source no longer contains unknown holes");
     require(text.find("????") == std::string::npos, "unknown hole cards were emitted");
     require(text.find(" sm ") == std::string::npos, "show/muck lines were emitted");
+
+    // Normalize a local copy of the published fixture and actually decode it.
+    // Excluded lines are exactly: `d dh p2 ????` is replaced with `d dh p2 QcQd`,
+    // and the `p1 sm Ac2d` / `p3 sm 7h6h` show lines are removed. All other
+    // published standard fields, hole cards, actions, and board groups are kept;
+    // private `_holdemai_*` fields supply the deck and internal mapping.
+    std::string normalized(kPublishedDwanIvey);
+    normalized = replace_line(normalized, "\"d dh p2 ????\"", "  \"d dh p2 QcQd\",");
+    normalized = remove_line(normalized, "\"p1 sm Ac2d\"");
+    normalized = remove_line(normalized, "\"p3 sm 7h6h\"");
+    const auto fixture_deck = deck_with_prefix({"Ac", "Qc", "7h", "2d", "Qd", "6h",
+                                                "Jc", "3d", "5c", "4h", "Jh"});
+    const std::vector<std::string> fixture_kinds = {
+        "raise_to", "raise_to", "fold", "call",
+        "card", "card", "card", "raise_to", "call",
+        "card", "raise_to", "raise_to", "raise_to", "call",
+        "card"};
+    normalized += "_holdemai_rules_version = \"dwan-ivey\"\n";
+    normalized += "_holdemai_hand_id = 1\n";
+    normalized += "_holdemai_button = 2\n";
+    normalized += "_holdemai_player_ids = [1, 2, 3]\n";
+    normalized += "_holdemai_seats = [0, 1, 2]\n";
+    normalized += "_holdemai_player_order = [0, 1, 2]\n";
+    normalized += "_holdemai_stakes = [1000, 2000, 500]\n";
+    normalized += "_holdemai_ante_kind = 1\n";
+    normalized += "_holdemai_blinds_present = true\n";
+    normalized += "_holdemai_blinds = [0, 1]\n";
+    normalized += deck_line(fixture_deck) + "\n";
+    normalized += event_kinds_line(fixture_kinds) + "\n";
+
+    const HandRecord fixture = codec.decode(normalized);
+    require(fixture.setup.players.size() == 3, "published fixture player count wrong");
+    require(fixture.setup.players[0].player == 1 && fixture.setup.players[0].seat == 0 &&
+                fixture.setup.players[0].stack == 1125600 &&
+                fixture.setup.players[1].player == 2 && fixture.setup.players[1].seat == 1 &&
+                fixture.setup.players[1].stack == 2000000 &&
+                fixture.setup.players[2].player == 3 && fixture.setup.players[2].seat == 2 &&
+                fixture.setup.players[2].stack == 553500,
+            "published fixture setup players wrong");
+    require(fixture.setup.stakes.small_blind == 1000 && fixture.setup.stakes.big_blind == 2000 &&
+                fixture.setup.stakes.ante == 500 && fixture.setup.stakes.ante_kind == AnteKind::per_player,
+            "published fixture stakes wrong");
+    require(fixture.setup.button == 2, "published fixture button wrong");
+    require(fixture.setup.blinds && fixture.setup.blinds->small_blind == 0 &&
+                fixture.setup.blinds->big_blind == 1,
+            "published fixture blinds wrong");
+    require(!fixture.result.has_value(), "published fixture unexpectedly has a result");
+
+    std::vector<std::pair<std::size_t, Card>> board_positions;
+    for (std::size_t i = 0; i < fixture.events.size(); ++i)
+        if (const auto* card = std::get_if<Card>(&fixture.events[i]))
+            board_positions.push_back({i, *card});
+    require(board_positions.size() == 5, "published fixture board count wrong");
+    const std::vector<std::size_t> expected_positions{4, 5, 6, 9, 14};
+    const std::vector<Card> expected_board{parse_card("Jc"), parse_card("3d"), parse_card("5c"),
+                                           parse_card("4h"), parse_card("Jh")};
+    for (std::size_t i = 0; i < board_positions.size(); ++i) {
+        require(board_positions[i].first == expected_positions[i] &&
+                    board_positions[i].second == expected_board[i],
+                "published fixture board grouping wrong");
+    }
+
+    const std::string reencoded = codec.encode(fixture);
+    for (const auto* line : {"variant = \"NT\"", "antes = [500, 500, 500]",
+                             "blinds_or_straddles = [1000, 2000, 0]", "min_bet = 2000",
+                             "starting_stacks = [1125600, 2000000, 553500]"}) {
+        require(reencoded.find(line) != std::string::npos,
+                "re-encoded published fixture lost a standard field");
+    }
+    for (const auto* group : {"\"d db Jc3d5c\"", "\"d db 4h\"", "\"d db Jh\"",
+                              "\"d dh p1 Ac2d\"", "\"d dh p3 7h6h\""}) {
+        require(reencoded.find(group) != std::string::npos,
+                "re-encoded published fixture lost a supported line");
+    }
+    require(reencoded.find("????") == std::string::npos, "normalized fixture still emitted unknown holes");
+    require(reencoded.find(" sm ") == std::string::npos, "normalized fixture emitted show/muck lines");
 }
 
 } // namespace
@@ -714,6 +862,8 @@ int main() {
         test_id_boundaries();
         test_rejections();
         test_optional_fields();
+        test_permuted_player_order();
+        test_blind_all_in_chance_node();
         test_published_dwan_ivey_fixture();
         std::cout << "All PHH history tests passed.\n";
     } catch (const std::exception& error) {
