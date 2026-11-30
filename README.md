@@ -11,14 +11,16 @@ required for the implemented modules.
 | `types` | Card notation/IDs, deck generation, duplicate detection, legal-action validation, checked chip arithmetic |
 | `tournament` | Single-table manager, dead-button rotation, heads-up transitions, blind levels, eliminations, tied prizes, independent clones |
 | `training` | Legal pot-size abstraction, uniform/learned policies, reproducible sampling, regret matching, full-tree tabular CFR, checkpoint save/load |
-| `hand_engine` | Interface only: betting, card dealing, side pots, and settlement still need implementation |
-| `evaluator` | Interface only: no showdown evaluator selected yet |
-| `history` | Interface only: no PHH import/export or replay implementation yet |
+| `hand_engine` | Concrete `HoldemHandEngine`: deck validation, dealing and forced bets, legal actions, full-raise reopening, explicit board chance nodes, fold/all-in runouts, layered side pots, uncalled-bet refunds, ties, odd chips, idempotent settlement |
+| `evaluator` | Concrete `StandardHandEvaluator` for every five-to-seven-card input, with a documented rank encoding and independent census/cross-check tests |
+| `history` | Concrete `PhhHistoryCodec` for a strict no-limit Texas Hold'em (`NT`) PHH subset, including replay-preserving private fields and explicit rejection of unsupported input |
+| `game_runner` | Deterministic seeded `play_hand` / `play_tournament_hand` adapter over the public engine, policy, and abstraction interfaces, plus a caller-RNG deck helper |
 
 The trainer is a working **small-game correctness baseline**, not a neural trainer
 or a full Hold'em solver. The test suite supplies an independent Kuhn poker game.
-Full tournament self-play requires a concrete hand engine and a game adapter;
-scaling will also require sampled traversal and neural/value approximation.
+Seeded single-table self-play now runs end to end with the concrete engine,
+evaluator, history codec, and runner. Scaling still requires sampled traversal and
+neural/value approximation; those remain out of scope.
 
 ## Build and test
 
@@ -31,17 +33,32 @@ ctest --test-dir build --output-on-failure
 ./build/engine_outline
 ```
 
+The four CTest executables are `engine_tests` (shared types, tournament, and
+training), `hand_engine_tests`, `history_tests`, and `game_runner_tests`.
+
 Without CMake, using a C++20 compiler:
 
 ```sh
 mkdir -p build
-c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Iinclude src/types.cpp src/tournament.cpp src/training.cpp examples/engine_outline.cpp -o build/engine_outline
-c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Iinclude src/types.cpp src/tournament.cpp src/training.cpp tests/engine_tests.cpp -o build/engine_tests
+c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Iinclude \
+    src/types.cpp src/tournament.cpp src/training.cpp \
+    src/holdem_engine.cpp src/standard_evaluator.cpp \
+    src/phh_history.cpp src/game_runner.cpp examples/engine_outline.cpp \
+    -o build/engine_outline
+c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Iinclude \
+    src/types.cpp src/tournament.cpp src/training.cpp \
+    src/holdem_engine.cpp src/standard_evaluator.cpp \
+    src/phh_history.cpp src/game_runner.cpp tests/engine_tests.cpp \
+    -o build/engine_tests
 ./build/engine_tests
 ./build/engine_outline
 ```
 
-For memory and undefined-behavior checks with Clang, compile the tests with
+The same source list with `tests/hand_engine_tests.cpp`,
+`tests/history_tests.cpp`, or `tests/game_runner_tests.cpp` builds the other
+suites.
+
+For memory and undefined-behavior checks with GCC or Clang, compile the tests with
 `-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer` in place of `-O2`.
 
 ## Shared types
@@ -54,15 +71,49 @@ For memory and undefined-behavior checks with Clang, compile the tests with
 - A raise amount is the total contribution on the current street. A bet into an
   unopened pot is also `raise_to`. Fold/check/call actions have amount zero.
 - `LegalActions` describes full-raise bounds or a short all-in, never both. Calls
-  use the actual payable amount, capped by the stack. The hand engine remains
-  responsible for deriving these bounds and betting-reopening rights.
+  use the actual payable amount, capped by the stack. The concrete hand engine
+  derives these bounds and the betting-reopening rights.
 - Simulator state and private history records must never be passed to policies.
   `PlayerObservation` contains only the viewer's cards and public information,
   including explicit dead-blind positions.
 
+## Hand engine and evaluator
+
+`HoldemHandEngine` implements the no-limit Hold'em rules inside one hand. It is
+deterministic: `HandSetup::deck` must contain all 52 distinct cards in deal order,
+and the engine has no hidden RNG. It validates the setup, deals two hole-card
+rounds starting with the first live seat clockwise from the button (the
+button/small blind is first heads-up), posts antes and blinds, and honors explicit
+dead-button or dead-small-blind positions. Board cards are never selected
+internally: the state exposes an explicit chance node over every unseen card and
+`apply_chance` installs one card in flop/turn/river order without burns.
+
+The engine offers exact integer legal actions, including check versus call, full
+raise bounds, short all-ins, and reopening only after a full raise (cumulative
+short all-ins that reach a full raise also reopen). Illegal actions, invalid
+chance cards, and wrong-street operations are rejected before mutation, so a
+rejected action leaves the state unchanged. Folding down to one live player settles
+the pot immediately without dealing the remaining board; all-in runouts use the
+same explicit chance nodes.
+Settlement layers side pots by contribution, keeps folded chips as dead money
+without making them eligible, refunds uncalled wagers, handles ties, and awards
+odd chips clockwise from the first seat after the button. `result()` throws until
+the hand is terminal and is read-only and idempotent afterwards. Observations
+expose only the viewer's hole cards and public state.
+
+`StandardHandEvaluator` covers every five-, six-, and seven-card input. Its rank
+value is `category << 20 | rank1 << 16 | rank2 << 12 | rank3 << 8 | rank4 << 4 |
+rank5`, with descending rank values and unused trailing slots zero. Tests enumerate
+the complete five-card census, cross-check categories against an independent
+reference, and verify the documented ordering. Showdown exposure and mucking are
+not modeled; tournament accounting treats chips only.
+
 ## Tournament usage and rules
 
 ```cpp
+#include "holdem/game_runner.hpp"
+#include "holdem/holdem_engine.hpp"
+#include "holdem/standard_evaluator.hpp"
 #include "holdem/tournament.hpp"
 
 holdem::TournamentConfig config;
@@ -72,8 +123,17 @@ config.levels = {
 };
 config.prizes = {3000, 1800, 1200}; // e.g. cents
 holdem::SingleTableTournament tournament(config, {10, 20, 30, 40, 50, 60});
-auto hand = tournament.next_hand();
-// Future hand engine: play hand, then tournament.finish_hand(hand.id, result).
+
+holdem::StandardHandEvaluator evaluator;
+holdem::HoldemHandEngine engine(evaluator);
+holdem::PotBetAbstraction abstraction;
+holdem::UniformPolicy policy;
+std::mt19937_64 rng(12345);
+while (!tournament.is_finished()) {
+    auto played = holdem::play_tournament_hand(engine, policy, abstraction,
+                                               tournament, rng);
+    // played.record is a complete, replayable HandRecord.
+}
 ```
 
 The player vector assigns stable seats 0..N-1. Supported fields have 2..10
@@ -109,9 +169,71 @@ Implemented rules and explicit simulation choices:
   zeros. `clone()` branches the manager independently.
 
 These choices are documented simulation rules, not a claim of implementing every
-[TDA procedure](https://www.pokertda.com/view-poker-tda-rules/). For the later hand
-engine, short-stack ante/blind priority, showdown exposure, and odd poker chips
-still need explicit rules. Prize splitting here concerns currency, not poker chips.
+[TDA procedure](https://www.pokertda.com/view-poker-tda-rules/). Inside a hand,
+antes are dead money, forced blinds are capped by the remaining stack and posted
+small blind then big blind, and odd chips are awarded clockwise from the first seat
+after the button. Showdown exposure/mucking and multi-table operation are not
+modeled. Prize splitting here concerns currency, not poker chips.
+
+## End-to-end self-play
+
+`include/holdem/game_runner.hpp` provides the concrete adapter:
+
+```cpp
+holdem::PlayedHand play_hand(const holdem::HandEngine& engine,
+                             const holdem::Policy& policy,
+                             const holdem::ActionAbstraction& abstraction,
+                             const holdem::HandSetup& setup,
+                             std::mt19937_64& rng);
+```
+
+`play_hand` requires `setup.deck` and starts the hand through `HandEngine`. At
+each decision node it observes the acting player, asks the abstraction for
+candidates, validates that every candidate is legal and unique, validates policy
+probabilities against that candidate list, and samples with the caller-owned RNG.
+At each chance node it samples the engine's explicit outcomes; it never draws
+hidden cards itself. The returned `PlayedHand` contains the terminal `HandResult`
+and a complete `HandRecord` whose events are board `Card`s and `Action`s in
+application order. Hole cards are represented by `setup.deck`. The adapter only
+reads engine results and never mutates a tournament.
+
+`shuffled_deck(rng)` is an explicit Fisher-Yates shuffle of `standard_deck()` with
+rejection sampling, so repeated runs with the same seed reproduce the same deck
+across standard libraries. `play_tournament_hand(engine, policy, abstraction,
+tournament, rng)` populates `next_hand().deck`, plays it, and commits the result
+through `Tournament::finish_hand`. Because `play_hand` has no tournament
+parameter, policies receive an empty `TournamentObservation`; callers needing
+tournament-dependent policies must wrap them with that context. A fixed event
+bound converts a non-terminating policy into an exception rather than a loop.
+
+## PHH history subset
+
+`PhhHistoryCodec` (in `include/holdem/phh_history.hpp`) implements a strict
+PHH-compatible no-limit Texas Hold'em subset. It emits the standard required
+fields `variant = "NT"`, `antes`, `blinds_or_straddles`, `min_bet`,
+`starting_stacks`, and `actions`, and accepts the documented optional PHH metadata
+fields without interpreting them. Hole cards are emitted in PHH player order from
+the engine's deal order, board cards are grouped as one three-card flop followed by
+one-card turn and river lines, and player actions use `f`, `cc`, and `cbr`. A
+complete 52-card `setup.deck` is mandatory for encoding.
+
+Replay-preserving extensions are stored in private `_holdemai_*` fields:
+`rules_version`, hand ID, button, player IDs, engine seats, original setup and
+result player order, stakes and ante kind, explicit blind positions, the full deck,
+event kinds (to distinguish check from call), and optional result/pots. Decoding
+restores exact `HandRecord` equality and is deterministic on re-encode. PHH's
+positional arrays are the primary format; the `_holdemai_player_order` and
+`_holdemai_result_order` extensions preserve the engine's original player order,
+falling back to ascending engine seat when absent.
+
+PHH has no standard representation for a dead button or dead small blind.
+`blinds_or_straddles` therefore carries the standard positional amounts as a
+best-effort PHH view, while `_holdemai_blinds` and `_holdemai_blinds_present`
+preserve the exact dead-blind positions used for replay. Other variants,
+multi-board hands, TOML null values, unknown fields, floating-point required
+amounts, missing or duplicate hole/board dealing, and trailing data are rejected
+before any partial record is returned. Heads-up antes and blinds use PHH's
+documented reversal of array index zero.
 
 ## Training usage and contracts
 
@@ -177,29 +299,47 @@ The implementation follows the tabular method in
 
 ## Verification
 
-The dependency-free test executable covers card encoding and invalid inputs,
-arithmetic boundaries, tournament result validation and rollback, dead blinds,
-every three-to-two-player elimination position, level progression, prize ties,
-independent clones, and 100 seeded synthetic tournaments checking chip/prize
-conservation. Synthetic results test tournament accounting; they do not test
-unimplemented Hold'em betting or settlement.
+`engine_tests` covers card encoding and invalid inputs, arithmetic boundaries,
+tournament result validation and rollback, dead blinds, every three-to-two-player
+elimination position, level progression, prize ties, independent clones, and 100
+seeded synthetic tournaments checking chip/prize conservation. Its training checks
+cover pot-sized raises, short all-ins, deduplication, regret normalization,
+reproducible sampling, learned-policy alignment, and exact checkpoint
+continuation. The independent Kuhn fixture checks the learned game value against
+-1/18 and enumerates all 64 deterministic strategies for each player to measure
+best-response exploitability after 5,000 iterations.
 
-Training tests cover pot-sized raises, short all-ins, deduplication, regret
-normalization, reproducible sampling, learned-policy action alignment, and exact
-checkpoint continuation. The independent Kuhn fixture checks the learned game
-value against -1/18 and enumerates all 64 deterministic strategies for each player
-to measure best-response exploitability after 5,000 iterations. These are meaningful
-small-game checks, not evidence of full Hold'em playing strength.
+`hand_engine_tests` covers evaluator census and independent cross-checks, dealing
+and observation privacy, rollback on illegal actions, preflop/postflop reopening,
+side pots and uncalled-bet refunds, antes/blinds, odd chips, all-in runouts, clone
+independence, and 2,000 seeded conservation hands.
+
+`history_tests` covers three-handed, heads-up, dead-small-blind, dead-button, and
+ante fixtures; exact encode/decode round trips; player-order extensions; the
+blind-all-in chance case; a published PHH fixture; and malformed, missing,
+duplicate, unsupported, and trailing-data rejection.
+
+`game_runner_tests` covers deterministic deck shuffling, same-seed replay,
+different-seed divergence, missing-deck and illegal/misaligned candidate rejection,
+legal candidate enforcement, a complete `play_hand` record round-tripped through
+`PhhHistoryCodec` with PHH hole-deal order, grouped board events, action order, and
+result/pots assertions, and seeded tournament self-play for two, three, and four
+players across multiple seeds while checking chip and prize conservation and
+same-seed tournament replay.
+
+These are correctness and determinism checks, not evidence of Hold'em playing
+strength.
 
 ## Next implementation steps
 
-1. Concrete hand state and legal transitions, including forced bets, explicit
-   chance nodes, minimum raises, reopening, fold wins, and all-in runouts.
-2. A validated showdown evaluator, side pots, uncalled-bet refunds, ties, and
-   settlement with chip conservation checks.
-3. PHH history/replay and a public-information-preserving training adapter.
-4. Sampled CFR, profiling/batched inference, neural models, and independent
-   evaluation opponents before scaling tournament self-play.
+1. Sampled CFR traversal, batched inference, and scalable action abstractions for
+   full Hold'em. These are explicitly out of scope for the current tabular
+   baseline.
+2. Neural policy/value models and independent evaluation opponents; no neural
+   trainer is included or claimed.
+3. Multi-table balancing, clock-based levels, and richer tournament structures.
+4. Optional PHH fields for exposure/mucking and broader variant coverage beyond
+   the documented `NT` subset.
 
 Potential reference projects: [OpenSpiel](https://github.com/google-deepmind/open_spiel),
 [PokerKit](https://github.com/uoftcprg/pokerkit),
