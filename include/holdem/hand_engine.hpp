@@ -20,6 +20,7 @@ struct HandSetup {
     // When present, use these positions rather than deriving blinds from button.
     // Necessary for tournament hands with a dead button or dead small blind.
     std::optional<BlindPositions> blinds;
+    std::optional<std::array<Card, 52>> deck;
 };
 
 // This is the only hand representation supplied to a decision-making policy.
